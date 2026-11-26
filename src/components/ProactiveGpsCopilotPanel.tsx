@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   Navigation,
   Zap,
@@ -81,6 +81,63 @@ export const ProactiveGpsCopilotPanel: React.FC<ProactiveGpsCopilotPanelProps> =
   onFrameRouteOnMap,
 }) => {
   const showInitialPermissionModal = !userGps && !gpsPromptDismissed;
+
+  const [copilotAdvice, setCopilotAdvice] = useState<string | null>(null);
+  const [copilotLoading, setCopilotLoading] = useState(false);
+
+  const fetchCopilotAdvice = useCallback(async () => {
+    setCopilotLoading(true);
+    try {
+      const topFacilities = suggestions.slice(0, 5).map((sug) => ({
+        name: sug.carpark
+          ? pickLocaleText(locale, sug.carpark.nameZh, sug.carpark.nameSc, sug.carpark.nameEn)
+          : sug.meter
+            ? pickLocaleText(locale, sug.meter.streetZh, sug.meter.streetSc, sug.meter.streetEn || sug.meter.streetZh)
+            : sug.id,
+        availableSpaces: sug.carpark?.availableSpaces ?? (sug.meter ? (sug.meter.occupied ? 0 : 1) : 0),
+        totalSpaces: sug.carpark?.totalSpaces ?? 1,
+        etaMinutes: Math.round(sug.totalEtaMins),
+        queueRiskScore: sug.queueRiskScore,
+      }));
+      const res = await fetch('/api/ai/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          locale,
+          intentMode,
+          origin: userGps?.coordinates ?? null,
+          destination: activeRoutePlan?.destinationCoords ?? null,
+          facilities: topFacilities,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.status === 429) {
+        const rateLimitMessage =
+          typeof data?.advice === 'string' && data.advice.trim()
+            ? data.advice
+            : pickLocaleText(
+                locale,
+                '已達 AI 查詢上限，請稍後再試。',
+                '已达 AI 查询上限，请稍后再试。',
+                'AI inquiry rate limit reached. Please try again shortly.'
+              );
+        setCopilotAdvice(rateLimitMessage);
+      } else if (data?.advice) {
+        setCopilotAdvice(data.advice);
+      }
+    } catch {
+      setCopilotAdvice(null);
+    } finally {
+      setCopilotLoading(false);
+    }
+  }, [suggestions, locale, intentMode, userGps, activeRoutePlan]);
+
+  // High-queue backup diversion: surfaced when a target's queueRiskScore >= HIGH_QUEUE_DIVERSION_THRESHOLD (55)
+  const diversionItem =
+    suggestions.find((s) => s.id === selectedSuggestionId && s.backupDiversion) ??
+    suggestions.find((s) => s.backupDiversion) ??
+    null;
+  const diversionPlan = diversionItem?.backupDiversion ?? null;
 
   return (
     <>
@@ -612,6 +669,23 @@ export const ProactiveGpsCopilotPanel: React.FC<ProactiveGpsCopilotPanelProps> =
                         <span className="truncate">
                           {pickLocaleText(locale, sug.reasonZh, sug.reasonSc, sug.reasonEn)}
                         </span>
+                        <span
+                          className={`shrink-0 font-semibold ${
+                            sug.queueRiskScore >= 55
+                              ? 'text-amber-300'
+                              : sug.queueRiskScore >= 35
+                                ? 'text-orange-300'
+                                : 'text-emerald-400'
+                          }`}
+                          title={pickLocaleText(
+                            locale,
+                            '門口排隊風險評分 (0-100)',
+                            '门口排队风险评分 (0-100)',
+                            'Entrance queue risk score (0-100)'
+                          )}
+                        >
+                          ⚠{sug.queueRiskScore}
+                        </span>
                         <span className="text-slate-300 shrink-0">
                           ~HK${sug.estimatedBaseCostHk}
                         </span>
@@ -620,6 +694,91 @@ export const ProactiveGpsCopilotPanel: React.FC<ProactiveGpsCopilotPanelProps> =
                   );
                 })}
               </div>
+            </div>
+
+            {/* High-Queue Backup Diversion (queueRiskScore >= 55 detected by proactiveRouteEngine) */}
+            {diversionPlan && diversionItem && (
+              <div className="p-3 rounded-xl bg-amber-950/70 border border-amber-500/50 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold text-amber-300">
+                      {pickLocaleText(
+                        locale,
+                        `高排隊風險：${diversionPlan.primaryQueueRiskScore}/100（警戒線 ${diversionPlan.threshold}）`,
+                        `高排队风险：${diversionPlan.primaryQueueRiskScore}/100（警戒线 ${diversionPlan.threshold}）`,
+                        `High queue risk: ${diversionPlan.primaryQueueRiskScore}/100 (threshold ${diversionPlan.threshold})`
+                      )}
+                    </div>
+                    <div className="text-[10px] text-slate-200 mt-0.5">
+                      {pickLocaleText(
+                        locale,
+                        `${diversionItem.carpark ? pickLocaleText(locale, diversionItem.carpark.nameZh, diversionItem.carpark.nameSc, diversionItem.carpark.nameEn) : diversionItem.id} 入口易塞 ～${diversionPlan.primaryEtaMins} 分鐘，建議改道以下備選（最快省 ～${diversionPlan.savedMins} 分鐘）：`,
+                        `${diversionItem.carpark ? pickLocaleText(locale, diversionItem.carpark.nameSc, diversionItem.carpark.nameSc, diversionItem.carpark.nameEn) : diversionItem.id} 入口易堵 ～${diversionPlan.primaryEtaMins} 分钟，建议改道以下备选（最快省 ～${diversionPlan.savedMins} 分钟）：`,
+                        `${diversionItem.id} entrance is queue-prone (~${diversionPlan.primaryEtaMins} min). Divert to a backup (up to ~${diversionPlan.savedMins} min saved):`
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  {diversionPlan.backups.map((backup) => {
+                    const backupName = backup.carpark
+                      ? pickLocaleText(
+                          locale,
+                          backup.carpark.nameZh,
+                          backup.carpark.nameSc,
+                          backup.carpark.nameEn
+                        )
+                      : backup.id;
+                    return (
+                      <button
+                        key={backup.id}
+                        onClick={() => onSelectSuggestion(backup)}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-left cursor-pointer transition-colors ${
+                          selectedSuggestionId === backup.id
+                            ? 'bg-amber-400 text-slate-950 border-amber-300'
+                            : 'bg-slate-950/80 hover:bg-slate-900 border-amber-500/40'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <ArrowRight className="w-3 h-3 shrink-0" />
+                          <span className="text-[11px] font-bold truncate">{backupName}</span>
+                        </span>
+                        <span className="flex items-center gap-1.5 text-[10px] font-mono-tabular shrink-0">
+                          <span className="font-bold">{backup.totalEtaMins}m</span>
+                          <span className="opacity-70">{backup.routeDistanceKm.toFixed(1)}km</span>
+                          <span className="text-emerald-400 font-semibold">⚠{backup.queueRiskScore}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* AI Co-Pilot Advisor via POST /api/ai/copilot */}
+            <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-700/60 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold text-fuchsia-400">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {pickLocaleText(locale, 'AI 副駕駛顧問', 'AI 副驾驶顾问', 'AI Co-Pilot Advisor')}
+                </div>
+                <button
+                  onClick={fetchCopilotAdvice}
+                  disabled={copilotLoading || suggestions.length === 0}
+                  className="flex items-center gap-1 text-[10px] px-2 py-1 rounded-md bg-fuchsia-500/20 border border-fuchsia-400/40 text-fuchsia-300 hover:bg-fuchsia-500/30 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${copilotLoading ? 'animate-spin' : ''}`} />
+                  {copilotLoading
+                    ? pickLocaleText(locale, '分析中…', '分析中…', 'Analyzing…')
+                    : pickLocaleText(locale, '問 AI', '问 AI', 'Ask AI')}
+                </button>
+              </div>
+              {copilotAdvice && (
+                <div className="text-[11px] leading-relaxed text-slate-300 bg-slate-950/60 rounded-lg p-2 border border-slate-800/60">
+                  {copilotAdvice}
+                </div>
+              )}
             </div>
 
             {/* STEP 3: Active Shortest Route + Traffic ETA + Interactive Cost Calculator */}

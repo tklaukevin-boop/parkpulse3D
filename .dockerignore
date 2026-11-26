@@ -4,3 +4,4 @@ dist
 .aistudio
 .env
 npm-debug.log*
+bun.lock

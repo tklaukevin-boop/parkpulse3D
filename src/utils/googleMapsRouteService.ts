@@ -3,6 +3,13 @@
  * Compliant with Google Maps Platform Web API standards and Solution Attribution.
  */
 
+import { INITIAL_TUNNEL_MONITORS } from '../data/hkParkingData';
+import {
+  buildFallbackStreetGeometry,
+  estimateDriveMins,
+  haversineDistanceKm,
+} from './proactiveRouteEngine';
+
 export interface GoogleRouteStep {
   instruction: string;
   distanceMeters: number;
@@ -337,4 +344,136 @@ export async function fetchGoogleRoutesApi(params: {
   }
 
   return null;
+}
+
+/**
+ * Client-side waypoint fallback: when the routing server cannot deliver a
+ * polyline, synthesise a street-grid-aligned multi-waypoint route locally so
+ * the map always renders a usable geometry instead of an empty one.
+ */
+export function buildClientWaypointFallback(
+  origin: [number, number],
+  destination: [number, number]
+): GoogleRouteResponse {
+  const waypoints = buildFallbackStreetGeometry(origin, destination, INITIAL_TUNNEL_MONITORS);
+
+  let distanceKm = 0;
+  for (let i = 1; i < waypoints.length; i++) {
+    distanceKm += haversineDistanceKm(waypoints[i - 1], waypoints[i]);
+  }
+  // HK urban winding factor already baked into the waypoint shape; keep a floor
+  const roadDistanceKm = Math.max(0.3, Number((distanceKm * 1.12).toFixed(2)));
+  const durationMins = Math.max(2, Math.round(estimateDriveMins(roadDistanceKm, 28)));
+
+  return {
+    success: true,
+    provider: 'fallback_geometry',
+    coordinates: waypoints,
+    distanceKm: roadDistanceKm,
+    durationMins,
+    routeSummary: 'Local waypoint geometry (routing service unavailable)',
+  };
+}
+
+/**
+ * Route calculation client for POST /api/routes/calculate.
+ * Accepts both live providers the server can return (`google_maps` and
+ * `osrm_td_hybrid`) and, if the server cannot route at all, degrades to a
+ * genuine client-side waypoint polyline instead of failing.
+ */
+export async function fetchGoogleRoute(params: {
+  origin: [number, number];
+  destination: [number, number];
+  language?: string;
+}): Promise<GoogleRouteResponse> {
+  const { origin, destination } = params;
+  if (
+    !Array.isArray(origin) ||
+    !Array.isArray(destination) ||
+    origin.length !== 2 ||
+    destination.length !== 2 ||
+    !Number.isFinite(origin[0]) ||
+    !Number.isFinite(origin[1]) ||
+    !Number.isFinite(destination[0]) ||
+    !Number.isFinite(destination[1])
+  ) {
+    return {
+      success: false,
+      provider: 'fallback_geometry',
+      coordinates: [],
+      distanceKm: 0,
+      durationMins: 0,
+      googleError: {
+        code: 'INVALID_COORDINATES',
+        message: 'Origin and destination must be numeric [lng, lat] pairs',
+        suggestionZh: '起訖點需為有效的經緯度座標 [lng, lat]。',
+        suggestionEn: 'Origin and destination must be valid [lng, lat] coordinates.',
+      },
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6500);
+    const res = await fetch('/api/routes/calculate', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        origin,
+        destination,
+        language: params.language || 'zh-HK',
+      }),
+    });
+    clearTimeout(timeout);
+
+    if (res.ok) {
+      const data = await res.json();
+      const provider = data?.provider;
+      const isLiveProvider = provider === 'google_maps' || provider === 'osrm_td_hybrid';
+      const coords: unknown = data?.coordinates;
+      if (
+        data &&
+        data.success !== false &&
+        isLiveProvider &&
+        Array.isArray(coords) &&
+        coords.length >= 2
+      ) {
+        const coordinates = (coords as unknown[]).filter(
+          (pt): pt is [number, number] =>
+            Array.isArray(pt) &&
+            pt.length === 2 &&
+            Number.isFinite(Number(pt[0])) &&
+            Number.isFinite(Number(pt[1]))
+        ) as [number, number][];
+        if (coordinates.length >= 2) {
+          const distanceKm =
+            Number.isFinite(Number(data.distanceKm)) && Number(data.distanceKm) > 0
+              ? Number(data.distanceKm)
+              : Number((haversineDistanceKm(origin, destination) * 1.34).toFixed(2));
+          const durationMins =
+            Number.isFinite(Number(data.durationMins)) && Number(data.durationMins) > 0
+              ? Number(data.durationMins)
+              : Math.max(2, Math.round(estimateDriveMins(distanceKm, 30)));
+          return {
+            ...(data as GoogleRouteResponse),
+            success: true,
+            provider: provider as 'google_maps' | 'osrm_td_hybrid',
+            coordinates,
+            distanceKm,
+            durationMins,
+            routeSummary:
+              data.routeSummary ||
+              (provider === 'google_maps'
+                ? 'Google Maps TRAFFIC_AWARE recommended route'
+                : 'OSRM geometry priced with TD live segment speeds'),
+          };
+        }
+      }
+    }
+  } catch {
+    // Server unreachable, timed out, or returned an unroutable payload
+  }
+
+  return buildClientWaypointFallback(origin, destination);
 }

@@ -76,8 +76,6 @@ import {
   requestDualPassGeolocation,
 } from './utils/proactiveRouteEngine';
 import {
-  CompactSmartMeterCatalog,
-  unpackSmartMeterCatalog,
   applyOccupancyStringToMeters,
   aggregateSmartMetersByCorridor,
   getSmartMeterOccupancyColor,
@@ -137,20 +135,18 @@ export default function App() {
   const [meters, setMeters] = useState<SmartMeterSpot[]>(() => buildInitialSmartMeters());
   const [roads, setRoads] = useState<RoadSegment[]>(() => INITIAL_ROADS);
   const [tunnels, setTunnels] = useState<TunnelCrossingMonitor[]>(() => INITIAL_TUNNEL_MONITORS);
-  const [cctvCameras] = useState<TdCctvCamera[]>(() => INITIAL_CCTV_CAMERAS);
-  const [incidents] = useState<TrafficIncidentNotice[]>(() => INITIAL_TRAFFIC_INCIDENTS);
+  const [cctvCameras, setCctvCameras] = useState<TdCctvCamera[]>(() => INITIAL_CCTV_CAMERAS);
+  const [incidents, setIncidents] = useState<TrafficIncidentNotice[]>(() => INITIAL_TRAFFIC_INCIDENTS);
 
   const [dataMode, setDataMode] = useState<'mode_a_edge' | 'mode_b_sim'>('mode_a_edge');
   const [upstreamLive, setUpstreamLive] = useState<boolean>(false);
   const [autoLiveTick, setAutoLiveTick] = useState<boolean>(true);
-  const [fullCatalogLoaded, setFullCatalogLoaded] = useState<boolean>(false);
 
   // Navigation, Filters & View State: Default to user's local district
   const [activeDistrict, setActiveDistrict] = useState<DistrictKey>(() => initialRegion.district);
   const [quickFilter, setQuickFilter] = useState<QuickFilterKey>('all');
   const [evPowerFilter, setEvPowerFilter] = useState<EvPowerFilter>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [meterViewMode, setMeterViewMode] = useState<'corridors' | 'bays'>('corridors');
   const [meterVehicleFilter, setMeterVehicleFilter] = useState<'ALL' | 'A' | 'G' | 'C'>('ALL');
   const [meterListLimit, setMeterListLimit] = useState<number>(80);
   const [carparkListLimit, setCarparkListLimit] = useState<number>(60);
@@ -350,24 +346,28 @@ export default function App() {
         const cpUrl = cpQueryParts.length > 0 ? `/api/carparks?${cpQueryParts.join('&')}` : '/api/carparks?radiusKm=2.0';
         const meterUrl = meterQueryParts.length > 0 ? `/api/meters?${meterQueryParts.join('&')}` : '/api/meters?radiusKm=2.0';
 
-        const [cpRes, meterRes, occRes, rdRes, tnRes] = await Promise.all([
+        const [cpRes, meterRes, occRes, rdRes, tnRes, cctvRes, incRes] = await Promise.all([
           fetch(cpUrl),
           fetch(meterUrl),
           fetch('/api/meters/occupancy'),
           fetch('/api/roads'),
           fetch('/api/tunnels'),
+          fetch('/api/cctv'),
+          fetch('/api/incidents'),
         ]);
 
         if (!cpRes.ok || !rdRes.ok) {
           throw new Error('Edge proxy unavailable');
         }
 
-        const [cpJson, meterJson, occJson, rdJson, tnJson] = await Promise.all([
+        const [cpJson, meterJson, occJson, rdJson, tnJson, cctvJson, incJson] = await Promise.all([
           cpRes.json(),
           meterRes.ok ? meterRes.json() : Promise.resolve(null),
           occRes.ok ? occRes.json() : Promise.resolve(null),
           rdRes.json(),
           tnRes.ok ? tnRes.json() : Promise.resolve({ data: null }),
+          cctvRes.ok ? cctvRes.json() : Promise.resolve(null),
+          incRes.ok ? incRes.json() : Promise.resolve(null),
         ]);
 
         if (Array.isArray(cpJson.data) && cpJson.data.length > 0) {
@@ -404,6 +404,14 @@ export default function App() {
           setRoads(rdJson.data);
           if (Array.isArray(tnJson.data)) {
             setTunnels(tnJson.data);
+          }
+          // TD CCTV registry + Special Traffic News: hydrate from live proxies,
+          // keeping the bundled seed registry when the upstream feed is unreachable.
+          if (cctvJson && Array.isArray(cctvJson.data) && cctvJson.data.length > 0) {
+            setCctvCameras(cctvJson.data);
+          }
+          if (incJson && Array.isArray(incJson.data) && incJson.data.length > 0) {
+            setIncidents(incJson.data);
           }
           setUpstreamLive(
             Boolean(cpJson.upstreamGovReachable || occJson?.upstreamMeterReachable)
@@ -488,13 +496,22 @@ export default function App() {
         setRoads(next.roads);
         setTunnels(next.tunnels);
       }
-    }, 6500);
+    }, 30000);
     return () => clearInterval(timer);
   }, [autoLiveTick, dataMode, fetchDualModeData]);
 
-  const handleManualPulse = () => {
+  const handleManualPulse = async () => {
     if (dataMode === 'mode_a_edge') {
-      fetchDualModeData();
+      // POST /api/simulate-tick advances the server-side edge telemetry engine, then re-pull the live snapshot
+      try {
+        const tickRes = await fetch('/api/simulate-tick', { method: 'POST' });
+        if (tickRes.ok) {
+          const tickJson = await tickRes.json();
+          if (Array.isArray(tickJson.roads) && tickJson.roads.length > 0) setRoads(tickJson.roads);
+          if (Array.isArray(tickJson.tunnels) && tickJson.tunnels.length > 0) setTunnels(tickJson.tunnels);
+        }
+      } catch {}
+      await fetchDualModeData();
     } else {
       const next = simulateTelemetryTick(
         carparksRef.current,
@@ -507,30 +524,6 @@ export default function App() {
       setTunnels(next.tunnels);
     }
   };
-
-  const dataSourceDisplay = useMemo(() => {
-    if (dataMode === 'mode_b_sim') {
-      return pickLocaleText(
-        locale,
-        `Mode B · 全港 ${meters.length.toLocaleString()} 個咪錶及車流引擎`,
-        `Mode B · 全港 ${meters.length.toLocaleString()} 个咪表及车流引擎`,
-        `Mode B · ${meters.length.toLocaleString()} HK Meters & Traffic Sim`
-      );
-    }
-    return upstreamLive
-      ? pickLocaleText(
-          locale,
-          `Mode A · DATA.GOV.HK 實時 (${meters.length.toLocaleString()} 咪錶)`,
-          `Mode A · DATA.GOV.HK 实时 (${meters.length.toLocaleString()} 咪表)`,
-          `Mode A · DATA.GOV.HK Live (${meters.length.toLocaleString()} Meters)`
-        )
-      : pickLocaleText(
-          locale,
-          'Mode A · Edge Proxy 實時數據流',
-          'Mode A · Edge Proxy 实时数据流',
-          'Mode A · Edge Proxy Live Stream'
-        );
-  }, [dataMode, upstreamLive, locale, meters.length]);
 
   // Synchronize CCTV camera speeds with live road speeds
   const liveCctvCameras = useMemo(() => {
@@ -586,6 +579,50 @@ export default function App() {
     () => detectViewportRegionLabel(viewportCenter, locale),
     [viewportCenter, locale]
   );
+
+  // Edge Spatial Index Gateway: on pan-settle, request the authoritative bbox-filtered
+  // stream from server.ts /api/viewport-facilities and union by id, so facilities sitting on
+  // the viewport edge are never missing from the local radial stream.
+  useEffect(() => {
+    if (!viewportSyncEnabled || !viewportBBox || dataMode === 'mode_b_sim') return;
+    const [west, south, east, north] = viewportBBox;
+    // carparks/cctv/incidents only: the meter corpus is already streamed authoritatively
+    // by /api/meters, so pulling it again here would balloon the poll payload.
+    const url =
+      `/api/viewport-facilities?bbox=${west.toFixed(5)},${south.toFixed(5)},` +
+      `${east.toFixed(5)},${north.toFixed(5)}&layers=carparks,cctv,incidents`;
+    const timeout = setTimeout(async () => {
+      try {
+        const res = await fetch(url, { headers: { Accept: 'application/json' } });
+        if (!res.ok) return;
+        const json = await res.json();
+        if (Array.isArray(json.carparks) && json.carparks.length > 0) {
+          setCarparks((prev) => {
+            const map = new Map(prev.map((cp) => [cp.id, cp]));
+            for (const cp of json.carparks as CarparkFacility[]) {
+              if (!map.has(cp.id)) map.set(cp.id, cp);
+            }
+            return Array.from(map.values());
+          });
+        }
+        // Meters are deliberately not requested here: the full corpus is ~20,699 spots,
+        // and the radial /api/meters stream owns that layer.
+        if (Array.isArray(json.cctv) && json.cctv.length > 0) {
+          setCctvCameras((prev) => {
+            const map = new Map(prev.map((c) => [c.id, c]));
+            for (const c of json.cctv as TdCctvCamera[]) map.set(c.id, c);
+            return Array.from(map.values());
+          });
+        }
+        if (Array.isArray(json.incidents) && json.incidents.length > 0) {
+          setIncidents(json.incidents as TrafficIncidentNotice[]);
+        }
+      } catch {
+        // Edge gateway unreachable: the local radial stream stays authoritative.
+      }
+    }, 900);
+    return () => clearTimeout(timeout);
+  }, [viewportSyncEnabled, viewportBBox, dataMode, activeDistrict]);
 
   // Compute live counts for each EV Spec option in the current scope
   const evSpecCounts = useMemo(() => {
@@ -1814,8 +1851,8 @@ export default function App() {
                       : quickFilter === 'no_queue'
                       ? t.filterNoQueue
                       : evPowerFilter === 'dc_super'
-                      ? '⚡ DC 超充'
-                      : '🔌 AC 中充'}
+                      ? pickLocaleText(locale, '⚡ DC 超充', '⚡ DC 超充', '⚡ DC Ultra')
+                      : pickLocaleText(locale, '🔌 AC 中充', '🔌 AC 中充', '🔌 AC Med')}
                   </span>
                   <button
                     onClick={() => {
@@ -2536,7 +2573,7 @@ export default function App() {
                               />
                               <span className="truncate">{streetName}</span>
                               <span className="text-[10px] font-mono-tabular px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 shrink-0">
-                                {corridor.vehicleTypeCode}類
+                                {corridor.vehicleTypeCode}{pickLocaleText(locale, '類', '类', ' class')}
                               </span>
                             </div>
                             <div className="text-[11px] text-slate-300 truncate mt-0.5">
@@ -2559,7 +2596,7 @@ export default function App() {
                         </div>
 
                         <div className="mt-1.5 text-[10px] text-slate-400 truncate font-mono-tabular">
-                          Pole #{corridor.sampleMeter.meterPoleId} · 🕒{' '}
+                          {pickLocaleText(locale, '咪錶柱', '咪表柱', 'Pole')} #{corridor.sampleMeter.meterPoleId} · 🕒{' '}
                           {pickLocaleText(
                             locale,
                             corridor.operatingHours,
@@ -2570,7 +2607,7 @@ export default function App() {
 
                         <div className="mt-1.5 pt-1.5 border-t border-slate-800/70 flex items-center justify-between text-[11px] text-slate-400 font-mono-tabular">
                           <span>
-                            {distKm.toFixed(2)} km · Max {corridor.maxDurationMins}m · HK$
+                            {distKm.toFixed(2)} km · {pickLocaleText(locale, '限時', '限时', 'Max')} {corridor.maxDurationMins}m · HK$
                             {corridor.ratePer15MinHk.toFixed(1)}/15m
                           </span>
                           <a
@@ -3073,7 +3110,7 @@ export default function App() {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleSelectCarpark(null as any);
+                      handleSelectCarpark(null);
                       setSelectedMeterId(null);
                     }}
                     className="p-1 rounded text-slate-400 hover:text-white"
@@ -3275,10 +3312,10 @@ export default function App() {
                               </div>
                               <div className="text-right shrink-0 font-mono-tabular">
                                 <div className={`text-sm font-bold ${vacColor}`}>
-                                  {sug.carpark ? `${sug.carpark.availableSpaces} ${t.spacesUnit}` : `${spaces} 空位`}
+                                  {sug.carpark ? `${sug.carpark.availableSpaces} ${t.spacesUnit}` : `${spaces} ${pickLocaleText(locale, '空位', '空位', 'vacant')}`}
                                 </div>
                                 <div className="text-[10px] text-slate-500">
-                                  {sug.carpark ? `/ ${sug.carpark.totalSpaces}` : '咪錶'}
+                                  {sug.carpark ? `/ ${sug.carpark.totalSpaces}` : pickLocaleText(locale, '咪錶', '咪表', 'Meter')}
                                 </div>
                               </div>
                             </div>
@@ -3422,7 +3459,7 @@ export default function App() {
                                   <div className="flex items-center gap-1.5 flex-wrap">
                                     {idx < 3 && (
                                       <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-bold text-[10px] shrink-0 border border-purple-500/30">
-                                        #{idx + 1} {dcTotal > 0 ? '⚡首選超充' : '🔌中充站'}
+                                        #{idx + 1} {dcTotal > 0 ? pickLocaleText(locale, '⚡首選超充', '⚡首選超充', '⚡ Top DC') : pickLocaleText(locale, '🔌中充站', '🔌中充站', '🔌 AC Dock')}
                                       </span>
                                     )}
                                     <span className="text-xs font-bold text-white truncate">
@@ -3445,15 +3482,17 @@ export default function App() {
                                 <div className="text-right shrink-0 font-mono-tabular">
                                   {dcTotal > 0 ? (
                                     <div className={`text-sm font-bold ${dcAvail > 0 ? 'text-cyan-400' : 'text-rose-400'}`}>
-                                      ⚡ {dcAvail}/{dcTotal} 槍
+                                      ⚡ {dcAvail}/{dcTotal} {pickLocaleText(locale, '槍', '枪', 'guns')}
                                     </div>
                                   ) : (
                                     <div className={`text-sm font-bold ${acAvail > 0 ? 'text-purple-400' : 'text-rose-400'}`}>
-                                      🔌 {acAvail}/{acTotal} 位
+                                      🔌 {acAvail}/{acTotal} {t.spacesUnit}
                                     </div>
                                   )}
                                   <div className="text-[10px] text-slate-400">
-                                    {dcTotal > 0 ? `${cp.evInfo.dcMaxKw}kW 超充` : `${cp.evInfo.acMaxKw}kW 中充`}
+                                    {dcTotal > 0
+                                      ? `${cp.evInfo.dcMaxKw}kW ${pickLocaleText(locale, '超充', '超充', 'DC Ultra')}`
+                                      : `${cp.evInfo.acMaxKw}kW ${pickLocaleText(locale, '中充', '中充', 'AC Med')}`}
                                   </div>
                                 </div>
                               </div>
@@ -3698,7 +3737,7 @@ export default function App() {
                     </button>
                   </div>
                   <span className="text-[11px] text-slate-500 font-mono-tabular">
-                    ParkPulse HK v2.4
+                    ParkPulse HK v2.5
                   </span>
                 </div>
               </div>

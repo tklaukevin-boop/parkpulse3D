@@ -1,4 +1,5 @@
-import express from 'express';
+import { gzip as gzipAsync } from "node:zlib";
+import express from 'express';import 'dotenv/config';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
@@ -21,6 +22,13 @@ import {
 } from './src/utils/proactiveRouteEngine.ts';
 import type { CompactSmartMeterCatalog } from './src/utils/tdSmartMeterService.ts';
 import { unpackSmartMeterCatalog } from './src/utils/tdSmartMeterService.ts';
+import {
+  SlidingWindowRateLimiter,
+  normalizeClientIp,
+  parsePositiveIntEnv,
+  parseNonNegativeIntEnv,
+  DEFAULT_AI_RATE_LIMIT_PER_MIN,
+} from './src/utils/aiRateLimiter.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -268,15 +276,180 @@ async function syncWithDataGovHk() {
   ]);
 }
 
+// ── Live OSRM routing fallback (public open road-network engine) ──────────────
+// Provides genuine geometry, distance, and ETA whenever the Google Routes API
+// key is absent or the Google request fails, using router.project-osrm.org
+// (public OSRM demo graph, which fully covers Hong Kong OSM road data).
+interface OsrmRouteStep {
+  instruction: string;
+  distanceMeters: number;
+  durationSeconds: number;
+}
+interface OsrmHybridRouteResult {
+  success: true;
+  provider: 'osrm_td_hybrid';
+  coordinates: [number, number][];
+  distanceKm: number;
+  durationMins: number;
+  routeSummary: string;
+  steps: OsrmRouteStep[];
+}
+
+const OSRM_MANEUVER_ZH: Record<string, string> = {
+  depart: '出發',
+  arrive: '抵達目的地',
+  turn: '轉彎',
+  'new name': '續行',
+  merge: '匯入主路',
+  'on ramp': '進入支路',
+  'off ramp': '退出主路',
+  fork: '分岔',
+  'end of road': '道路盡頭',
+  continue: '續行',
+  roundabout: '環形交叉口',
+  rotary: '環形交叉口',
+};
+
+async function fetchOsrmHybridRoute(
+  origin: [number, number],
+  destination: [number, number],
+  waypoints: [number, number][],
+  language: string
+): Promise<OsrmHybridRouteResult | null> {
+  const coordStr = [origin, ...waypoints, destination]
+    .map(([lng, lat]) => `${lng.toFixed(6)},${lat.toFixed(6)}`)
+    .join(';');
+  const url =
+    `https://router.project-osrm.org/route/v1/driving/${coordStr}` +
+    '?overview=full&geometries=geojson&steps=true&alternatives=false';
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return null;
+
+    const data = (await res.json()) as {
+      code?: string;
+      routes?: Array<{
+        distance?: number;
+        duration?: number;
+        geometry?: { coordinates?: unknown };
+        legs?: Array<{ steps?: Array<{ distance?: number; duration?: number; maneuver?: { type?: string; modifier?: string } }> }>;
+      }>;
+    };
+    const route = data?.code === 'Ok' ? data?.routes?.[0] : undefined;
+    const rawCoords = route?.geometry?.coordinates;
+    if (
+      !route ||
+      !Array.isArray(rawCoords) ||
+      rawCoords.length < 2 ||
+      typeof route.distance !== 'number' ||
+      typeof route.duration !== 'number'
+    ) {
+      return null;
+    }
+
+    const coordinates: [number, number][] = rawCoords
+      .filter((c): c is [number, number] =>
+        Array.isArray(c) &&
+        c.length >= 2 &&
+        Number.isFinite(c[0]) &&
+        Number.isFinite(c[1])
+      )
+      .map((c) => [c[0], c[1]] as [number, number]);
+    if (coordinates.length < 2) return null;
+
+    const distanceKm = Math.max(0.1, Number((route.distance / 1000).toFixed(2)));
+    const durationMins = Math.max(1, Math.round(route.duration / 60));
+
+    const steps: OsrmRouteStep[] = [];
+    for (const leg of route.legs || []) {
+      for (const s of leg?.steps || []) {
+        const type = s?.maneuver?.type || 'continue';
+        const modifier = s?.maneuver?.modifier || '';
+        const labelEn = `${type}${modifier ? ` ${modifier}` : ''}`;
+        const zhBase = OSRM_MANEUVER_ZH[type];
+        const instruction =
+          language === 'en'
+            ? labelEn
+            : zhBase
+              ? `${zhBase}${modifier ? `（${modifier}）` : ''}`
+              : labelEn;
+        steps.push({
+          instruction,
+          distanceMeters: Number(s?.distance) || 0,
+          durationSeconds: Math.round(Number(s?.duration) || 0),
+        });
+        if (steps.length >= 80) break;
+      }
+      if (steps.length >= 80) break;
+    }
+
+    const routeSummary =
+      language === 'en'
+        ? `OSRM open road-network route: ${distanceKm} km, about ${durationMins} min (no live traffic adjustment applied)`
+        : `OSRM 開放路網路線：${distanceKm} 公里，約 ${durationMins} 分鐘（未加入即時車況修正）`;
+
+    return {
+      success: true,
+      provider: 'osrm_td_hybrid',
+      coordinates,
+      distanceKm,
+      durationMins,
+      routeSummary,
+      steps,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  const trustProxyHops = parseNonNegativeIntEnv(process.env.TRUST_PROXY_HOPS, 1);
+  app.set('trust proxy', trustProxyHops);
   app.use(express.json({ limit: '16kb' }));
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
+
+  // Dependency-free gzip for JSON payloads. The territory-wide catalog streams are
+  // multi-megabyte, so compressing them is what keeps 30s polling and map panning viable.
+  const GZIP_THRESHOLD_BYTES = 2048;
+  app.use((req, res, next) => {
+    const encoding = String(req.headers['accept-encoding'] || '');
+    if (!encoding.includes('gzip')) return next();
+    const originalJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      const payload = Buffer.from(JSON.stringify(body), 'utf8');
+      if (payload.length < GZIP_THRESHOLD_BYTES) {
+        res.type('application/json');
+        return res.end(payload);
+      }
+      gzipAsync(payload, { level: 6 }, (err, compressed) => {
+        if (err) {
+          res.type('application/json');
+          return res.end(payload);
+        }
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Length', String(compressed.length));
+        res.end(compressed);
+      });
+      return res;
+    }) as express.Response['json'];
+    next();
+  });
+
 
   // Start initial sync and prewarm TD CCTV snapshots in background
   syncWithDataGovHk();
@@ -309,49 +482,110 @@ async function startServer() {
     prewarmCctvSnapshots();
   }, 55000);
 
-  // Mode A Edge Proxy Endpoints
+  // Mode A Edge Proxy Endpoints — viewport (bbox) & district filtering across
+  // carparks, smart meters, TD CCTV cameras, tunnels, and road segments.
   app.get('/api/viewport-facilities', (req, res) => {
     const bboxParam = typeof req.query.bbox === 'string' ? req.query.bbox : '';
     const parts = bboxParam.split(',').map(Number);
     const hasValidBBox = parts.length === 4 && parts.every((n) => !Number.isNaN(n));
+    const districtParam =
+      typeof req.query.district === 'string' ? req.query.district.trim().toLowerCase() : '';
+    const hasDistrict = districtParam !== '' && districtParam !== 'all';
 
-    if (!hasValidBBox) {
+    // Optional `layers` selector lets clients pull only what they need, instead of
+    // forcing the full 20,699-spot meter corpus into every viewport refresh.
+    const layersParam = typeof req.query.layers === 'string' ? req.query.layers : '';
+    const requested = layersParam
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const wants = (layer: string) => requested.length === 0 || requested.includes(layer);
+
+    if (!hasValidBBox && !hasDistrict) {
       res.json({
         source: upstreamGovReachable
           ? 'DATA.GOV.HK HKeMobility Live Hybrid'
           : 'Edge Spatial Index Gateway',
         upstreamGovReachable,
         timestamp: new Date().toISOString(),
-        carparks: stateCarparks,
-        meters: stateMeters,
-        roads: stateRoads,
-        tunnels: stateTunnels,
+        mode: 'full_catalog',
+        layers: requested.length > 0 ? requested : 'all',
+        carparks: wants('carparks') ? stateCarparks : [],
+        meters: wants('meters') ? stateMeters : [],
+        cctv: wants('cctv') ? stateCctv : [],
+        roads: wants('roads') ? stateRoads : [],
+        tunnels: wants('tunnels') ? stateTunnels : [],
+        incidents: wants('incidents') ? stateIncidents : [],
       });
       return;
     }
 
-    const [west, south, east, north] = parts;
-    const pad = 0.018;
-    const inBox = (coords: [number, number]) =>
-      coords[0] >= west - pad &&
-      coords[0] <= east + pad &&
-      coords[1] >= south - pad &&
-      coords[1] <= north + pad;
+    let mode: 'viewport_bbox' | 'district';
+    let visibleCarparks: typeof stateCarparks;
+    let visibleMeters: typeof stateMeters;
+    let visibleCctv: typeof stateCctv;
+    let visibleTunnels: typeof stateTunnels;
+    let visibleRoads: typeof stateRoads;
+    let bboxOut: [number, number, number, number] | null = null;
 
-    const visibleCarparks = stateCarparks.filter((c) => inBox(c.coordinates));
-    const visibleMeters = stateMeters.filter((m) => inBox(m.coordinates));
+    if (hasValidBBox) {
+      mode = 'viewport_bbox';
+      const [west, south, east, north] = parts;
+      bboxOut = [west, south, east, north];
+      const pad = 0.018;
+      const inBox = (coords: [number, number]) =>
+        coords[0] >= west - pad &&
+        coords[0] <= east + pad &&
+        coords[1] >= south - pad &&
+        coords[1] <= north + pad;
+
+      visibleCarparks = stateCarparks.filter((c) => inBox(c.coordinates));
+      visibleMeters = stateMeters.filter((m) => inBox(m.coordinates));
+      visibleCctv = stateCctv.filter((c) => inBox(c.coordinates));
+      visibleTunnels = stateTunnels.filter((t) => inBox(t.coordinates));
+      visibleRoads = stateRoads.filter((r) => r.coordinates.some((pt) => inBox(pt)));
+    } else {
+      mode = 'district';
+      visibleCarparks = stateCarparks.filter((c) => c.districtKey === districtParam);
+      visibleMeters = stateMeters.filter((m) => m.districtKey === districtParam);
+      visibleCctv = stateCctv.filter((c) => c.districtKey === districtParam);
+      visibleRoads = stateRoads.filter((r) => r.districtKey === districtParam);
+      // Cross-harbour tunnel journey indicators span multiple districts; always included.
+      visibleTunnels = stateTunnels;
+    }
 
     res.json({
       source: upstreamGovReachable
-        ? 'DATA.GOV.HK Spatial BBox Stream'
-        : 'Edge Spatial BBox Stream',
+        ? mode === 'viewport_bbox'
+          ? 'DATA.GOV.HK Spatial BBox Stream'
+          : 'DATA.GOV.HK District Stream'
+        : mode === 'viewport_bbox'
+          ? 'Edge Spatial BBox Stream'
+          : 'Edge District Stream',
       upstreamGovReachable,
       timestamp: new Date().toISOString(),
-      bbox: [west, south, east, north],
-      carparks: visibleCarparks.length > 0 ? visibleCarparks : stateCarparks,
-      meters: visibleMeters,
-      roads: stateRoads,
-      tunnels: stateTunnels,
+      mode,
+      bbox: bboxOut,
+      district: mode === 'district' ? districtParam : null,
+      layers: requested.length > 0 ? requested : 'all',
+      carparks: wants('carparks') ? visibleCarparks : [],
+      meters: wants('meters') ? visibleMeters : [],
+      cctv: wants('cctv') ? visibleCctv : [],
+      roads: wants('roads') ? visibleRoads : [],
+      tunnels: wants('tunnels') ? visibleTunnels : [],
+      incidents: wants('incidents')
+        ? mode === 'district'
+          ? stateIncidents.filter((i) => i.districtKey === districtParam || districtParam === 'all')
+          : stateIncidents.filter((i) => {
+              const [w, s, e, n] = parts;
+              return (
+                i.coordinates[0] >= w - 0.018 &&
+                i.coordinates[0] <= e + 0.018 &&
+                i.coordinates[1] >= s - 0.018 &&
+                i.coordinates[1] <= n + 0.018
+              );
+            })
+        : [],
     });
   });
 
@@ -661,6 +895,145 @@ function haversineDistanceKm(coord1: [number, number], coord2: [number, number])
     });
   });
 
+  // OpenRouter AI Co-Pilot Proxy (Server-side Only)
+  const openRouterApiKey = (process.env.OPENROUTER_API_KEY || '').trim();
+  const openRouterModel = (process.env.OPENROUTER_MODEL || 'openai/gpt-4o-mini').trim();
+  const aiRateLimitPerMin = parsePositiveIntEnv(
+    process.env.AI_RATE_LIMIT_PER_MIN,
+    DEFAULT_AI_RATE_LIMIT_PER_MIN
+  );
+  const aiCopilotRateLimiter = new SlidingWindowRateLimiter({
+    limit: aiRateLimitPerMin,
+    windowMs: 60_000,
+  });
+
+  app.post('/api/ai/copilot', async (req, res) => {
+    const { prompt, context, locale, intentMode, origin, destination, facilities } = req.body || {};
+    const safeLocale = locale === 'en' || locale === 'zh-CN' ? locale : 'zh-HK';
+
+    const clientKey = normalizeClientIp(req.ip);
+    const rateCheck = aiCopilotRateLimiter.consume(clientKey);
+    res.setHeader('X-RateLimit-Limit', String(rateCheck.limit));
+    res.setHeader('X-RateLimit-Remaining', String(rateCheck.remaining));
+    res.setHeader('X-RateLimit-Reset', String(Math.ceil(rateCheck.resetAt / 1000)));
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      const rateLimitAdvice =
+        safeLocale === 'en'
+          ? `AI Co-Pilot inquiry limit reached (max ${rateCheck.limit} inquiries per minute). Please retry in ${rateCheck.retryAfterSeconds}s.`
+          : safeLocale === 'zh-CN'
+            ? `已达 AI 副驾驶查询上限（每分钟最多 ${rateCheck.limit} 次）。请在 ${rateCheck.retryAfterSeconds} 秒后重试。`
+            : `已達 AI 副駕駛查詢上限（每分鐘最多 ${rateCheck.limit} 次）。請於 ${rateCheck.retryAfterSeconds} 秒後重試。`;
+      res.status(429).json({
+        provider: 'rate_limiter',
+        advice: rateLimitAdvice,
+        error: 'Too many AI inquiries. Rate limit exceeded.',
+        limit: rateCheck.limit,
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+      });
+      return;
+    }
+
+    const fallbackAdvice =
+      safeLocale === 'en'
+        ? 'AI Co-Pilot is temporarily unavailable. Prioritize facilities with live availability, lower queue risk, and the shortest ETA.'
+        : safeLocale === 'zh-CN'
+          ? 'AI 副驾驶暂时不可用。请优先选择实时空位充足、排队风险较低且 ETA 最短的设施。'
+          : 'AI 副駕駛暫時不可用。請優先選擇實時空位充足、排隊風險較低且 ETA 最短的設施。';
+
+    if (!openRouterApiKey) {
+      res.status(503).json({
+        provider: 'openrouter',
+        advice: fallbackAdvice,
+        error: 'OPENROUTER_API_KEY is not configured',
+      });
+      return;
+    }
+
+    const facilityLines = Array.isArray(facilities)
+      ? facilities
+          .slice(0, 5)
+          .map((facility: any, index: number) => {
+            const name = facility?.name ?? facility?.id ?? `Facility ${index + 1}`;
+            const available = facility?.availableSpaces ?? facility?.vacancy ?? 'n/a';
+            const total = facility?.totalSpaces ?? 'n/a';
+            const eta = facility?.etaMinutes ?? 'n/a';
+            const queueRisk = facility?.queueRiskScore ?? 'n/a';
+            return `${index + 1}. ${name} | available ${available}/${total} | ETA ${eta} min | queue risk ${queueRisk}`;
+          })
+          .join('\n')
+      : '';
+
+    const userPrompt = [
+      typeof prompt === 'string' ? prompt : '',
+      `Locale: ${safeLocale}`,
+      `Intent mode: ${typeof intentMode === 'string' ? intentMode : 'smart_auto'}`,
+      origin ? `Origin: ${JSON.stringify(origin)}` : '',
+      destination ? `Destination: ${JSON.stringify(destination)}` : '',
+      context ? `Context: ${JSON.stringify(context).slice(0, 4000)}` : '',
+      facilityLines ? `Ranked facilities:\n${facilityLines}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${openRouterApiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+          'X-Title': 'ParkPulse 3D',
+        },
+        body: JSON.stringify({
+          model: openRouterModel,
+          temperature: 0.2,
+          max_tokens: 320,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are ParkPulse 3D, a Hong Kong parking, EV charging, curbside smart-meter, queue-risk, and traffic co-pilot. Answer in the requested locale. Be concise, operational, and safety-aware.',
+            },
+            { role: 'user', content: userPrompt.slice(0, 6000) },
+          ],
+        }),
+      });
+      clearTimeout(timer);
+
+      if (!response.ok) {
+        const detail = await response.text();
+        res.status(502).json({
+          provider: 'openrouter',
+          model: openRouterModel,
+          advice: fallbackAdvice,
+          error: `OpenRouter request failed (${response.status})`,
+          detail: detail.slice(0, 300),
+        });
+        return;
+      }
+
+      const data = await response.json();
+      const advice = data?.choices?.[0]?.message?.content;
+      res.json({
+        provider: 'openrouter',
+        model: openRouterModel,
+        advice: typeof advice === 'string' && advice.trim() ? advice : fallbackAdvice,
+      });
+    } catch (err) {
+      console.error('OpenRouter copilot proxy failed:', err);
+      res.status(502).json({
+        provider: 'openrouter',
+        model: openRouterModel,
+        advice: fallbackAdvice,
+        error: 'Failed to reach OpenRouter',
+      });
+    }
+  });
+
   // Google Maps Platform Routes API Integration Proxy (Server-side Only)
   const serverGoogleApiKey = (process.env.GOOGLE_MAPS_API_KEY || '').trim();
   const routeRateLimiter = new Map<string, { count: number; resetAt: number }>();
@@ -668,24 +1041,33 @@ function haversineDistanceKm(coord1: [number, number], coord2: [number, number])
 
   app.post('/api/routes/calculate', async (req, res) => {
     const { origin, destination, language } = req.body || {};
-    if (
-      !Array.isArray(origin) ||
-      origin.length !== 2 ||
-      !Array.isArray(destination) ||
-      destination.length !== 2 ||
-      typeof origin[0] !== 'number' ||
-      typeof origin[1] !== 'number' ||
-      typeof destination[0] !== 'number' ||
-      typeof destination[1] !== 'number' ||
-      !isWithinHongKongBounds(origin as [number, number]) ||
-      !isWithinHongKongBounds(destination as [number, number])
-    ) {
-      res.status(400).json({ error: 'Origin and destination must be valid Hong Kong [lng, lat] coordinate pairs' });
+    const isFiniteHkPair = (v: unknown): v is [number, number] =>
+      Array.isArray(v) &&
+      v.length === 2 &&
+      typeof v[0] === 'number' &&
+      Number.isFinite(v[0]) &&
+      typeof v[1] === 'number' &&
+      Number.isFinite(v[1]) &&
+      isWithinHongKongBounds(v as [number, number]);
+    if (!isFiniteHkPair(origin) || !isFiniteHkPair(destination)) {
+      res.status(400).json({ error: 'Origin and destination must be finite Hong Kong [lng, lat] coordinate pairs' });
+      return;
+    }
+
+    const rawWaypoints = (req.body as { waypoints?: unknown })?.waypoints;
+    if (rawWaypoints !== undefined && !Array.isArray(rawWaypoints)) {
+      res.status(400).json({ error: 'waypoints must be an array of [lng, lat] coordinate pairs' });
+      return;
+    }
+    const waypointList: [number, number][] = Array.isArray(rawWaypoints) ? rawWaypoints : [];
+    if (waypointList.length > 6 || !waypointList.every(isFiniteHkPair)) {
+      res.status(400).json({ error: 'waypoints must be at most 6 finite Hong Kong [lng, lat] coordinate pairs' });
       return;
     }
 
     const safeLang = language === 'en' || language === 'zh-CN' ? language : 'zh-HK';
-    const cacheKey = `${origin[0].toFixed(4)},${origin[1].toFixed(4)}->${destination[0].toFixed(4)},${destination[1].toFixed(4)}:${safeLang}`;
+    const wpKey = waypointList.map((w) => `${w[0].toFixed(4)},${w[1].toFixed(4)}`).join('|');
+    const cacheKey = `${origin[0].toFixed(4)},${origin[1].toFixed(4)}->${destination[0].toFixed(4)},${destination[1].toFixed(4)}:${safeLang}${wpKey ? `:via:${wpKey}` : ''}`;
     const now = Date.now();
 
     // 1. Serve cached route first without consuming rate-limit quota
@@ -734,15 +1116,54 @@ function haversineDistanceKm(coord1: [number, number], coord2: [number, number])
       }
     }
 
+    // 4. No Google key configured or Google failed → live OSRM open road-network
+    //    routing so real geometry is ALWAYS returned to the client when reachable.
+    const osrmResult = await fetchOsrmHybridRoute(
+      origin as [number, number],
+      destination as [number, number],
+      waypointList,
+      safeLang
+    );
+    if (osrmResult) {
+      if (!serverRouteCache.has(cacheKey) && serverRouteCache.size >= 500) {
+        const oldestKey = serverRouteCache.keys().next().value;
+        if (oldestKey) serverRouteCache.delete(oldestKey);
+      }
+      serverRouteCache.set(cacheKey, { data: osrmResult, expiresAt: now + 120_000 });
+      res.json(osrmResult);
+      return;
+    }
+
+    // 5. Both engines unavailable: honest failure, never success with empty coords.
     res.json({
+      success: false,
       provider: 'osrm_td_hybrid',
-      message: 'Transport Department live traffic & OSRM engine',
+      coordinates: [],
+      distanceKm: 0,
+      durationMins: 0,
+      message: 'No routing engine reachable (GOOGLE_MAPS_API_KEY unset and OSRM upstream unavailable). Retrying is recommended.',
     });
+  });
+
+  // Global error safety net: malformed JSON bodies (e.g. literal NaN tokens)
+  // and unexpected handler failures return clean 4xx/5xx JSON, never HTML
+  // stack traces.
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err instanceof SyntaxError || err?.type === 'entity.parse.failed' || err?.type === 'entity.too.large') {
+      res.status(400).json({ error: 'Request body must be valid JSON within the 16kb size limit' });
+      return;
+    }
+    console.error('Unhandled request error:', err?.message || err);
+    res.status(500).json({ error: 'Internal server error' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

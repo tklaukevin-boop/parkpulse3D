@@ -544,3 +544,23 @@ export function aggregateSmartMetersByCorridor(
   }
   return list;
 }
+
+export interface SmartMeterOccupancyResponse {
+  source: string;
+  upstreamMeterReachable: boolean;
+  lastSyncTime: number;
+  totalSpots: number;
+  vacantCount: number;
+  occupiedCount: number;
+  occupancyString: string;
+}
+
+export async function fetchSmartMeterOccupancy(): Promise<SmartMeterOccupancyResponse | null> {
+  try {
+    const res = await fetch('/api/meters/occupancy');
+    if (!res.ok) return null;
+    return (await res.json()) as SmartMeterOccupancyResponse;
+  } catch {
+    return null;
+  }
+}

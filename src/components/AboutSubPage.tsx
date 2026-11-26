@@ -44,7 +44,7 @@ export const AboutSubPage: React.FC<AboutSubPageProps> = ({ locale, onClose }) =
                   )}
                 </h1>
                 <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                  v2.4
+                  v2.5
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">

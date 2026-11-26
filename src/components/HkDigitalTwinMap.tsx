@@ -399,6 +399,7 @@ export const HkDigitalTwinMap: React.FC<HkDigitalTwinMapProps> = ({
     } else {
       for (const layer of style.layers) {
         try {
+          if (layer.id.startsWith('hk-')) continue;
           if (layer.type === 'background') {
             map.setPaintProperty(layer.id, 'background-color', '#f8fafc');
           } else if (layer.type === 'fill') {
@@ -485,6 +486,9 @@ export const HkDigitalTwinMap: React.FC<HkDigitalTwinMapProps> = ({
 
     for (const layer of style.layers) {
       try {
+        // ParkPulse hk-* overlay layers keep their data-driven paint and are styled
+        // explicitly in the overlay section below; never clobber them here.
+        if (layer.id.startsWith('hk-')) continue;
         if (layer.type === 'background') {
           map.setPaintProperty(layer.id, 'background-color', '#060c1a');
         } else if (layer.type === 'fill') {
@@ -577,6 +581,7 @@ export const HkDigitalTwinMap: React.FC<HkDigitalTwinMapProps> = ({
       setWebglFallback(true);
       return;
     }
+    let moveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
     try {
       const map = new maplibregl.Map({
@@ -633,7 +638,6 @@ export const HkDigitalTwinMap: React.FC<HkDigitalTwinMapProps> = ({
         }
       };
 
-      let moveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
       map.on('moveend', () => {
         if (moveDebounceTimer) clearTimeout(moveDebounceTimer);
         moveDebounceTimer = setTimeout(() => {
@@ -943,6 +947,7 @@ export const HkDigitalTwinMap: React.FC<HkDigitalTwinMapProps> = ({
     }
 
     return () => {
+      if (moveDebounceTimer) clearTimeout(moveDebounceTimer);
       markersRef.current.forEach(({ marker }) => marker.remove());
       markersRef.current.clear();
       cctvMarkersRef.current.forEach(({ marker }) => marker.remove());
@@ -1006,6 +1011,65 @@ export const HkDigitalTwinMap: React.FC<HkDigitalTwinMapProps> = ({
       activeRouteSource.setData(buildActiveRouteGeoJSON(activeRouteCoords));
     }
   }, [carparks, roads, is3DView, activeEvMode, activeRouteCoords, mapLoaded]);
+  // Animate the active route dash. The pinned CDN runtime (maplibre-gl 4.7.1,
+  // index.html) predates line-dash-offset, so the [1.5, 2.2] dash pattern is
+  // marched by morphing line-dasharray through its phase-shifted 6-run
+  // equivalents: offset in the dash half -> [d-s, g, d, g, s+e, e], offset in
+  // the gap half -> [e, g-x, d, g, d, x+e] (each cycle spans two full periods,
+  // with epsilon joins so the runs always alternate on/off).
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    if (!activeRouteCoords || activeRouteCoords.length < 2) return;
+    if (!map.getLayer('hk-active-route-dash')) return;
+
+    const DASH = 1.5;
+    const GAP = 2.2;
+    const PERIOD = DASH + GAP;
+    const SPEED_UNITS_PER_SEC = 2.4;
+    const UPDATE_INTERVAL_MS = 33;
+    const EPS = 0.001;
+
+    let offset = 0;
+    let rafId = 0;
+    let lastPaintAt = 0;
+    let lastFrameAt = performance.now();
+
+    const paintDash = () => {
+      const gapOffset = offset - DASH;
+      const dashArray =
+        offset < DASH
+          ? [DASH - offset, GAP, DASH, GAP, offset + EPS, EPS]
+          : [EPS, GAP - gapOffset, DASH, GAP, DASH, gapOffset + EPS];
+      try {
+        map.setPaintProperty('hk-active-route-dash', 'line-dasharray', dashArray);
+      } catch {
+        return false;
+      }
+      return true;
+    };
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - lastFrameAt) / 1000);
+      lastFrameAt = now;
+      offset = (offset + SPEED_UNITS_PER_SEC * dt) % PERIOD;
+      if (now - lastPaintAt >= UPDATE_INTERVAL_MS) {
+        lastPaintAt = now;
+        if (!paintDash()) return;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      try {
+        if (map.getLayer('hk-active-route-dash')) {
+          map.setPaintProperty('hk-active-route-dash', 'line-dasharray', [DASH, GAP]);
+        }
+      } catch {}
+    };
+  }, [activeRouteCoords, mapLoaded]);
 
   // Dedicated sync for all 20,699 Smart Meters GeoJSON source
   useEffect(() => {

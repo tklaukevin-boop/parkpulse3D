@@ -4,7 +4,6 @@ import {
   RoadSegment,
   TunnelCrossingMonitor,
   LocaleKey,
-  calculateDistanceKm,
   pickLocaleText,
 } from '../data/hkParkingData';
 
@@ -33,6 +32,10 @@ export interface ProactiveSuggestionItem {
   reasonEn: string;
   carpark?: CarparkFacility;
   meter?: SmartMeterSpot;
+  /** 0–100 entrance queue-risk score (0 for curbside meters, which have no entrance queue). */
+  queueRiskScore: number;
+  /** Present when this target's queueRiskScore >= HIGH_QUEUE_DIVERSION_THRESHOLD (55). */
+  backupDiversion?: BackupDiversionPlan;
   straightDistanceKm: number;
   routeDistanceKm: number;
   estimatedDriveMins: number;
@@ -156,6 +159,266 @@ export const PRESET_DRIVER_GPS_ANCHORS: PresetDriverGpsAnchor[] = [
 export function isWithinHongKongBounds(coords: [number, number]): boolean {
   const [lng, lat] = coords;
   return lng >= 113.82 && lng <= 114.45 && lat >= 22.15 && lat <= 22.56;
+}
+
+// ── Haversine distance + live-speed ETA primitives ───────────────────────────
+const EARTH_RADIUS_KM = 6371;
+
+/** Great-circle Haversine distance between two [lng, lat] pairs, in km. */
+export function haversineDistanceKm(
+  from: [number, number],
+  to: [number, number]
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(to[1] - from[1]);
+  const dLng = toRad(to[0] - from[0]);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(from[1])) * Math.cos(toRad(to[1])) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/** HK urban winding factor: street distance is ~1.34x the Haversine crow-flies distance. */
+const HK_WINDING_FACTOR = 1.34;
+
+/** ETA in minutes for a road distance at a given speed (km/h), clamped to HK drivable speeds. */
+export function estimateDriveMins(
+  roadDistanceKm: number,
+  speedKmh: number
+): number {
+  const safeSpeed = Math.max(12, Math.min(55, speedKmh));
+  return Math.max(1.5, (Math.max(0, roadDistanceKm) / safeSpeed) * 60);
+}
+
+// ── Queue risk scoring & high-queue backup diversion ─────────────────────────
+/**
+ * Queue-risk score (0–100) for a carpark entrance, derived from live TD vacancy,
+ * entrance wait estimate, adjacent-road speed, and the queueRisk flag.
+ */
+export const HIGH_QUEUE_DIVERSION_THRESHOLD = 55;
+
+export function deriveQueueRiskScore(cp: CarparkFacility): number {
+  const vacancyRatio = cp.availableSpaces / Math.max(1, cp.totalSpaces);
+  const vacancyPts =
+    vacancyRatio < 0.02 ? 30 : vacancyRatio < 0.05 ? 25 : vacancyRatio < 0.1 ? 18
+    : vacancyRatio < 0.2 ? 11 : vacancyRatio < 0.35 ? 5 : 0;
+  const waitPts = Math.min(40, Math.max(0, cp.estimatedWaitMins) * 1.6);
+  const s = cp.adjacentRoadSpeedKmh;
+  const speedPts = s < 12 ? 20 : s < 18 ? 15 : s < 25 ? 9 : s < 32 ? 4 : 0;
+  const flagPts = cp.queueRisk ? 10 : 0;
+  return Math.max(0, Math.min(100, Math.round(vacancyPts + waitPts + speedPts + flagPts)));
+}
+
+export interface DriverFacilityScore {
+  carpark: CarparkFacility;
+  queueRiskScore: number;
+  highQueueRisk: boolean;
+  straightDistanceKm: number;
+  routeDistanceKm: number;
+  estimatedDriveMins: number;
+  trafficPenaltyMins: number;
+  queueWaitMins: number;
+  totalEtaMins: number;
+  exactTotalEtaMins: number;
+  trafficCondition: 'good' | 'average' | 'bad';
+  estimatedBaseCostHk: number;
+  score: number;
+}
+
+/**
+ * Score one carpark facility for the driver's current GPS anchor and intent mode.
+ * Lower `score` = better. EV intent weights drive time harder and rewards live DC supply;
+ * parking intent adds the entrance queue penalty and vacancy-abundance bonus.
+ */
+export function scoreFacilityForDriver(
+  carpark: CarparkFacility,
+  userCoords: [number, number],
+  intentMode: DriverIntentMode,
+  tunnels: TunnelCrossingMonitor[],
+  evPowerFilter: 'all' | 'dc_super' | 'ac_medium' = 'all'
+): DriverFacilityScore {
+  const queueWaitMins = carpark.queueRisk ? carpark.estimatedWaitMins : 0;
+  const m = evaluateRouteMetricsToTarget(
+    userCoords,
+    carpark.coordinates,
+    carpark.adjacentRoadSpeedKmh,
+    queueWaitMins,
+    tunnels
+  );
+  const queueRiskScore = deriveQueueRiskScore(carpark);
+
+  let score: number;
+  let estimatedBaseCostHk: number;
+
+  if (intentMode === 'ev_charging') {
+    const ratePerKwh = parseEvTariffPerKwh(carpark.evInfo.tariffHk);
+    estimatedBaseCostHk = Math.round(
+      carpark.hourlyFeeHk * 1 + ratePerKwh * 30 + (m.crossing ? m.crossing.tollHk : 0)
+    );
+    const dcBonus =
+      carpark.evInfo.dcAvailable > 0
+        ? -Math.min(3.0, 0.8 + carpark.evInfo.dcAvailable * 0.45)
+        : 1.5;
+    const powerBonus =
+      carpark.evInfo.dcMaxKw >= 60 ? -Math.min(1.5, (carpark.evInfo.dcMaxKw / 250) * 1.5) : 0;
+    const filterPenalty = matchesCarparkEvFilter(carpark, evPowerFilter) ? 0 : 60;
+    score = m.exactTotalEtaMins * 1.35 + m.routeDistanceKm * 2.2 + dcBonus + powerBonus + filterPenalty;
+  } else {
+    estimatedBaseCostHk = Math.round(
+      carpark.hourlyFeeHk * 2 + (m.crossing ? m.crossing.tollHk : 0)
+    );
+    const queuePenalty = queueRiskScore >= HIGH_QUEUE_DIVERSION_THRESHOLD ? 14 : queueWaitMins > 0 ? 7 : 0;
+    const abundanceBonus = -Math.min(2.0, (carpark.availableSpaces / 30) * 2.0);
+    score =
+      m.exactTotalEtaMins * 1.4 +
+      m.routeDistanceKm * 2.4 +
+      queuePenalty +
+      abundanceBonus +
+      carpark.hourlyFeeHk * 0.08;
+  }
+
+  return {
+    carpark,
+    queueRiskScore,
+    highQueueRisk: queueRiskScore >= HIGH_QUEUE_DIVERSION_THRESHOLD,
+    straightDistanceKm: m.straightDistanceKm,
+    routeDistanceKm: m.routeDistanceKm,
+    estimatedDriveMins: m.estimatedDriveMins,
+    trafficPenaltyMins: m.trafficPenaltyMins,
+    queueWaitMins: m.queueWaitMins,
+    totalEtaMins: m.totalEtaMins,
+    exactTotalEtaMins: m.exactTotalEtaMins,
+    trafficCondition: m.trafficCondition,
+    estimatedBaseCostHk,
+    score,
+  };
+}
+
+function matchesCarparkEvFilter(
+  cp: CarparkFacility,
+  evPowerFilter: 'all' | 'dc_super' | 'ac_medium'
+): boolean {
+  if (!cp.evInfo.hasEv) return false;
+  if (evPowerFilter === 'dc_super') {
+    return cp.evInfo.dcAvailable > 0 && cp.evInfo.dcMaxKw >= 60;
+  }
+  if (evPowerFilter === 'ac_medium') {
+    return cp.evInfo.acAvailable > 0;
+  }
+  return cp.evInfo.dcAvailable > 0 || cp.evInfo.acAvailable > 0;
+}
+
+export interface BackupDiversionPlan {
+  /** Queue-risk score of the congested primary target. */
+  primaryQueueRiskScore: number;
+  /** Score at/above which the engine diverts to a backup (literally 55). */
+  threshold: number;
+  /** Live ETA minutes at the congested primary target. */
+  primaryEtaMins: number;
+  /** Ranked backup stops, best first (max 3), each below the threshold. */
+  backups: ProactiveSuggestionItem[];
+  /** Extra minutes saved by taking the best backup, incl. avoided queue wait. */
+  savedMins: number;
+}
+
+/**
+ * High-queue backup diversion detection: when a target's queueRiskScore is
+ * >= HIGH_QUEUE_DIVERSION_THRESHOLD (55), rank nearby alternatives that are
+ * below the threshold so the co-pilot can offer a genuine detour.
+ */
+export function detectHighQueueBackupDiversion(
+  primary: CarparkFacility,
+  carparks: CarparkFacility[],
+  userCoords: [number, number],
+  tunnels: TunnelCrossingMonitor[],
+  intentMode: DriverIntentMode = 'parking_only',
+  evPowerFilter: 'all' | 'dc_super' | 'ac_medium' = 'all'
+): BackupDiversionPlan | null {
+  const primaryScore = scoreFacilityForDriver(primary, userCoords, intentMode, tunnels, evPowerFilter);
+  if (primaryScore.queueRiskScore < HIGH_QUEUE_DIVERSION_THRESHOLD) return null;
+
+  const ranked = carparks
+    .filter((cp) => cp.id !== primary.id)
+    .filter((cp) => cp.availableSpaces >= 3)
+    .filter((cp) => (intentMode === 'ev_charging' ? matchesCarparkEvFilter(cp, evPowerFilter) : true))
+    .map((cp) => scoreFacilityForDriver(cp, userCoords, intentMode === 'smart_auto' ? 'parking_only' : intentMode, tunnels, evPowerFilter))
+    .filter((s) => s.queueRiskScore < HIGH_QUEUE_DIVERSION_THRESHOLD)
+    .sort((a, b) => a.score - b.score || a.routeDistanceKm - b.routeDistanceKm || a.carpark.id.localeCompare(b.carpark.id))
+    .slice(0, 3);
+
+  if (ranked.length === 0) return null;
+
+  const backups = ranked.map((fs) => buildBackupSuggestion(fs, intentMode));
+
+  const savedMins = Math.max(
+    0,
+    Math.round(primaryScore.totalEtaMins - ranked[0].totalEtaMins)
+  );
+
+  return {
+    primaryQueueRiskScore: primaryScore.queueRiskScore,
+    threshold: HIGH_QUEUE_DIVERSION_THRESHOLD,
+    backups,
+    primaryEtaMins: Math.round(primaryScore.totalEtaMins),
+    savedMins,
+  };
+}
+
+// Convert a scored backup facility into a selectable suggestion item (one level deep, no nested diversion)
+function buildBackupSuggestion(
+  fs: DriverFacilityScore,
+  intentMode: DriverIntentMode
+): ProactiveSuggestionItem {
+  const cp = fs.carpark;
+  const isEv = intentMode === 'ev_charging';
+  return {
+    id: `sug-divert-${cp.id}`,
+    category: isEv ? 'ev_dock' : 'carpark',
+    badgeZh: '🔀 避堵備選',
+    badgeSc: '🔀 避堵备选',
+    badgeEn: '🔀 Divert Backup',
+    reasonZh: `避開排隊 · ${fs.routeDistanceKm.toFixed(1)}km · 空位 ${cp.availableSpaces}個 · 風險 ${fs.queueRiskScore}/100`,
+    reasonSc: `避开排队 · ${fs.routeDistanceKm.toFixed(1)}km · 空位 ${cp.availableSpaces}个 · 风险 ${fs.queueRiskScore}/100`,
+    reasonEn: `Queue-free · ${fs.routeDistanceKm.toFixed(1)}km · ${cp.availableSpaces} spaces · risk ${fs.queueRiskScore}/100`,
+    carpark: cp,
+    queueRiskScore: fs.queueRiskScore,
+    straightDistanceKm: fs.straightDistanceKm,
+    routeDistanceKm: fs.routeDistanceKm,
+    estimatedDriveMins: fs.estimatedDriveMins,
+    trafficPenaltyMins: fs.trafficPenaltyMins,
+    queueWaitMins: fs.queueWaitMins,
+    totalEtaMins: fs.totalEtaMins,
+    estimatedBaseCostHk: fs.estimatedBaseCostHk,
+    trafficCondition: fs.trafficCondition,
+    score: fs.score,
+  };
+}
+
+/**
+ * Attach high-queue backup diversion plans to a ranked suggestion list, so the
+ * co-pilot UI can offer one-click detours around congested entrances.
+ */
+export function applyHighQueueBackupDiversion(
+  items: ProactiveSuggestionItem[],
+  carparks: CarparkFacility[],
+  userCoords: [number, number],
+  tunnels: TunnelCrossingMonitor[],
+  intentMode: DriverIntentMode = 'smart_auto',
+  evPowerFilter: 'all' | 'dc_super' | 'ac_medium' = 'all'
+): ProactiveSuggestionItem[] {
+  return items.map((item) => {
+    if (!item.carpark) return item;
+    if (deriveQueueRiskScore(item.carpark) < HIGH_QUEUE_DIVERSION_THRESHOLD) return item;
+    const plan = detectHighQueueBackupDiversion(
+      item.carpark,
+      carparks,
+      userCoords,
+      tunnels,
+      intentMode,
+      evPowerFilter
+    );
+    return plan ? { ...item, backupDiversion: plan } : item;
+  });
 }
 
 export interface GeolocationResult {
@@ -321,8 +584,8 @@ export function detectOptimalCrossHarbourTunnel(
   let bestScore = Infinity;
 
   for (const tun of tunnels) {
-    const d1 = calculateDistanceKm(origin, tun.coordinates);
-    const d2 = calculateDistanceKm(tun.coordinates, destination);
+    const d1 = haversineDistanceKm(origin, tun.coordinates);
+    const d2 = haversineDistanceKm(tun.coordinates, destination);
     const waitMins = directionToHk ? tun.toHkMins : tun.toKlnMins;
     const score = (d1 + d2) * 1.6 + waitMins;
     if (score < bestScore) {
@@ -354,14 +617,14 @@ export function evaluateRouteMetricsToTarget(
   queueWaitMins: number,
   tunnels: TunnelCrossingMonitor[]
 ) {
-  const straightDistanceKm = Math.max(0.15, calculateDistanceKm(origin, targetCoords));
+  const straightDistanceKm = Math.max(0.15, haversineDistanceKm(origin, targetCoords));
   const crossing = detectOptimalCrossHarbourTunnel(origin, targetCoords, tunnels);
 
   // Urban HK road winding factor ~1.34x (or via tunnel if cross-harbour)
   let routeDistanceKm = straightDistanceKm * 1.34;
   if (crossing) {
-    const leg1 = calculateDistanceKm(origin, crossing.tunnel.coordinates);
-    const leg2 = calculateDistanceKm(crossing.tunnel.coordinates, targetCoords);
+    const leg1 = haversineDistanceKm(origin, crossing.tunnel.coordinates);
+    const leg2 = haversineDistanceKm(crossing.tunnel.coordinates, targetCoords);
     routeDistanceKm = Math.max(straightDistanceKm * 1.25, (leg1 + leg2) * 1.28);
   }
 
@@ -422,59 +685,35 @@ export function computeProactiveSuggestions(
 
   // 1. Evaluate EV Charging Docks (strictly honoring evPowerFilter & smooth continuous bonuses)
   const evCandidates = carparks
-    .filter((cp) => {
-      if (!cp.evInfo.hasEv) return false;
-      if (evPowerFilter === 'dc_super') {
-        return cp.evInfo.dcAvailable > 0 && cp.evInfo.dcMaxKw >= 60;
-      }
-      if (evPowerFilter === 'ac_medium') {
-        return cp.evInfo.acAvailable > 0;
-      }
-      return cp.evInfo.dcAvailable > 0 || cp.evInfo.acAvailable > 0;
-    })
+    .filter((cp) => matchesCarparkEvFilter(cp, evPowerFilter))
     .map((cp) => {
-      const m = evaluateRouteMetricsToTarget(
+      const fs = scoreFacilityForDriver(
+        cp,
         userCoords,
-        cp.coordinates,
-        cp.adjacentRoadSpeedKmh,
-        cp.queueRisk ? cp.estimatedWaitMins : 0,
-        tunnels
+        'ev_charging',
+        tunnels,
+        evPowerFilter
       );
-      const ratePerKwh = parseEvTariffPerKwh(cp.evInfo.tariffHk);
-      const estimatedBaseCostHk = Math.round(
-        cp.hourlyFeeHk * 1 + ratePerKwh * 30 + (m.crossing ? m.crossing.tollHk : 0)
-      );
-      // Smooth continuous bonuses (no step cliffs at 4 plugs or 150kW)
-      const dcBonus =
-        cp.evInfo.dcAvailable > 0
-          ? -Math.min(3.0, 0.8 + cp.evInfo.dcAvailable * 0.45)
-          : 1.5;
-      const powerBonus =
-        cp.evInfo.dcMaxKw >= 60
-          ? -Math.min(1.5, (cp.evInfo.dcMaxKw / 250) * 1.5)
-          : 0;
-      const score =
-        m.exactTotalEtaMins * 1.35 + m.routeDistanceKm * 2.2 + dcBonus + powerBonus;
-
       return {
         id: `sug-ev-${cp.id}`,
         category: 'ev_dock' as const,
         badgeZh: '⚡ 首選最近超充站',
         badgeSc: '⚡ 首选最近超充站',
         badgeEn: '⚡ Best Closest EV Dock',
-        reasonZh: `距你 ${m.routeDistanceKm.toFixed(1)}km · 空閒 DC ${cp.evInfo.dcAvailable}槍 (${cp.evInfo.dcMaxKw}kW) · 路況${m.trafficCondition === 'good' ? '暢順' : m.trafficCondition === 'average' ? '正常' : '略擠'}`,
-        reasonSc: `距你 ${m.routeDistanceKm.toFixed(1)}km · 空闲 DC ${cp.evInfo.dcAvailable}枪 (${cp.evInfo.dcMaxKw}kW) · 路况${m.trafficCondition === 'good' ? '畅顺' : m.trafficCondition === 'average' ? '正常' : '略挤'}`,
-        reasonEn: `${m.routeDistanceKm.toFixed(1)}km away · ${cp.evInfo.dcAvailable} DC plugs (${cp.evInfo.dcMaxKw}kW) · Traffic ${m.trafficCondition}`,
+        reasonZh: `距你 ${fs.routeDistanceKm.toFixed(1)}km · 空閒 DC ${cp.evInfo.dcAvailable}槍 (${cp.evInfo.dcMaxKw}kW) · 路況${fs.trafficCondition === 'good' ? '暢順' : fs.trafficCondition === 'average' ? '正常' : '略擠'}`,
+        reasonSc: `距你 ${fs.routeDistanceKm.toFixed(1)}km · 空闲 DC ${cp.evInfo.dcAvailable}枪 (${cp.evInfo.dcMaxKw}kW) · 路况${fs.trafficCondition === 'good' ? '畅顺' : fs.trafficCondition === 'average' ? '正常' : '略挤'}`,
+        reasonEn: `${fs.routeDistanceKm.toFixed(1)}km away · ${cp.evInfo.dcAvailable} DC plugs (${cp.evInfo.dcMaxKw}kW) · Traffic ${fs.trafficCondition}`,
         carpark: cp,
-        straightDistanceKm: m.straightDistanceKm,
-        routeDistanceKm: m.routeDistanceKm,
-        estimatedDriveMins: m.estimatedDriveMins,
-        trafficPenaltyMins: m.trafficPenaltyMins,
-        queueWaitMins: m.queueWaitMins,
-        totalEtaMins: m.totalEtaMins,
-        estimatedBaseCostHk,
-        trafficCondition: m.trafficCondition,
-        score,
+        queueRiskScore: fs.queueRiskScore,
+        straightDistanceKm: fs.straightDistanceKm,
+        routeDistanceKm: fs.routeDistanceKm,
+        estimatedDriveMins: fs.estimatedDriveMins,
+        trafficPenaltyMins: fs.trafficPenaltyMins,
+        queueWaitMins: fs.queueWaitMins,
+        totalEtaMins: fs.totalEtaMins,
+        estimatedBaseCostHk: fs.estimatedBaseCostHk,
+        trafficCondition: fs.trafficCondition,
+        score: fs.score,
       };
     })
     .sort(stableTieBreak);
@@ -483,24 +722,13 @@ export function computeProactiveSuggestions(
   const parkingCandidates = carparks
     .filter((cp) => cp.availableSpaces >= 3)
     .map((cp) => {
-      const m = evaluateRouteMetricsToTarget(
+      const fs = scoreFacilityForDriver(
+        cp,
         userCoords,
-        cp.coordinates,
-        cp.adjacentRoadSpeedKmh,
-        cp.queueRisk ? cp.estimatedWaitMins : 0,
-        tunnels
+        intentMode === 'smart_auto' ? 'parking_only' : intentMode,
+        tunnels,
+        evPowerFilter
       );
-      const estimatedBaseCostHk = Math.round(
-        cp.hourlyFeeHk * 2 + (m.crossing ? m.crossing.tollHk : 0)
-      );
-      const queuePenalty = cp.queueRisk ? 14 : 0;
-      const abundanceBonus = -Math.min(2.0, (cp.availableSpaces / 30) * 2.0);
-      const score =
-        m.exactTotalEtaMins * 1.4 +
-        m.routeDistanceKm * 2.4 +
-        queuePenalty +
-        abundanceBonus +
-        cp.hourlyFeeHk * 0.08;
 
       return {
         id: `sug-cp-${cp.id}`,
@@ -508,19 +736,20 @@ export function computeProactiveSuggestions(
         badgeZh: '🅿️ 最近免排隊泊車',
         badgeSc: '🅿️ 最近免排队泊车',
         badgeEn: '🅿️ Closest Smooth Carpark',
-        reasonZh: `距你 ${m.routeDistanceKm.toFixed(1)}km · 即時空位 ${cp.availableSpaces}個 · 時租 HK$${cp.hourlyFeeHk}`,
-        reasonSc: `距你 ${m.routeDistanceKm.toFixed(1)}km · 实时空位 ${cp.availableSpaces}个 · 时租 HK$${cp.hourlyFeeHk}`,
-        reasonEn: `${m.routeDistanceKm.toFixed(1)}km away · ${cp.availableSpaces} spaces · HK$${cp.hourlyFeeHk}/hr`,
+        reasonZh: `距你 ${fs.routeDistanceKm.toFixed(1)}km · 即時空位 ${cp.availableSpaces}個 · 時租 HK$${cp.hourlyFeeHk}`,
+        reasonSc: `距你 ${fs.routeDistanceKm.toFixed(1)}km · 实时空位 ${cp.availableSpaces}个 · 时租 HK$${cp.hourlyFeeHk}`,
+        reasonEn: `${fs.routeDistanceKm.toFixed(1)}km away · ${cp.availableSpaces} spaces · HK$${cp.hourlyFeeHk}/hr`,
         carpark: cp,
-        straightDistanceKm: m.straightDistanceKm,
-        routeDistanceKm: m.routeDistanceKm,
-        estimatedDriveMins: m.estimatedDriveMins,
-        trafficPenaltyMins: m.trafficPenaltyMins,
-        queueWaitMins: m.queueWaitMins,
-        totalEtaMins: m.totalEtaMins,
-        estimatedBaseCostHk,
-        trafficCondition: m.trafficCondition,
-        score,
+        queueRiskScore: fs.queueRiskScore,
+        straightDistanceKm: fs.straightDistanceKm,
+        routeDistanceKm: fs.routeDistanceKm,
+        estimatedDriveMins: fs.estimatedDriveMins,
+        trafficPenaltyMins: fs.trafficPenaltyMins,
+        queueWaitMins: fs.queueWaitMins,
+        totalEtaMins: fs.totalEtaMins,
+        estimatedBaseCostHk: fs.estimatedBaseCostHk,
+        trafficCondition: fs.trafficCondition,
+        score: fs.score,
       };
     })
     .sort(stableTieBreak);
@@ -531,7 +760,7 @@ export function computeProactiveSuggestions(
     const mt = meters[i];
     if (mt.occupied || mt.meterStatus === 'OU') continue;
     if (mt.vehicleTypeCode && mt.vehicleTypeCode !== 'A') continue;
-    const distKm = calculateDistanceKm(userCoords, mt.coordinates);
+    const distKm = haversineDistanceKm(userCoords, mt.coordinates);
     const key = mt.corridorGroupId !== undefined ? String(mt.corridorGroupId) : mt.streetEn;
     const existing = closestByCorridor.get(key);
     if (
@@ -564,6 +793,7 @@ export function computeProactiveSuggestions(
         reasonSc: `距你 ${m.routeDistanceKm.toFixed(1)}km · ${mt.districtSc} · 路边即泊 HK$${(mt.ratePer15MinHk * 4).toFixed(0)}/小时`,
         reasonEn: `${m.routeDistanceKm.toFixed(1)}km away · ${mt.districtEn} · HK$${(mt.ratePer15MinHk * 4).toFixed(0)}/hr`,
         meter: mt,
+        queueRiskScore: 0,
         straightDistanceKm: m.straightDistanceKm,
         routeDistanceKm: m.routeDistanceKm,
         estimatedDriveMins: m.estimatedDriveMins,
@@ -578,26 +808,44 @@ export function computeProactiveSuggestions(
     .sort(stableTieBreak);
 
   if (intentMode === 'ev_charging') {
-    return evCandidates.slice(0, 3).map((item, idx) => ({
+    const relabeled = evCandidates.slice(0, 3).map((item, idx) => ({
       ...item,
       badgeZh: idx === 0 ? '⚡ 最佳超充首選' : idx === 1 ? '⚡ 次選高速充電' : '⚡ 備選充電場站',
       badgeSc: idx === 0 ? '⚡ 最佳超充首选' : idx === 1 ? '⚡ 次选高速充电' : '⚡ 备选充电场站',
       badgeEn: idx === 0 ? '⚡ #1 Best EV Dock' : idx === 1 ? '⚡ #2 Fast EV Hub' : '⚡ #3 Alt EV Hub',
     }));
+    return applyHighQueueBackupDiversion(
+      relabeled,
+      carparks,
+      userCoords,
+      tunnels,
+      intentMode,
+      evPowerFilter
+    );
   }
 
   if (intentMode === 'parking_only') {
-    return parkingCandidates.slice(0, 3).map((item, idx) => ({
+    const relabeled = parkingCandidates.slice(0, 3).map((item, idx) => ({
       ...item,
       badgeZh: idx === 0 ? '🅿️ 最快免排隊首選' : idx === 1 ? '🅿️ 次選充足車位' : '🅿️ 抵泊備選車場',
       badgeSc: idx === 0 ? '🅿️ 最快免排队首选' : idx === 1 ? '🅿️ 次选充足车位' : '🅿️ 抵泊备选车场',
       badgeEn: idx === 0 ? '🅿️ #1 Best Carpark' : idx === 1 ? '🅿️ #2 Abundant Spaces' : '🅿️ #3 Alt Carpark',
     }));
+    return applyHighQueueBackupDiversion(
+      relabeled,
+      carparks,
+      userCoords,
+      tunnels,
+      intentMode,
+      evPowerFilter
+    );
   }
 
   if (intentMode === 'curbside_meter') {
     return meterCandidates.slice(0, 3);
   }
+
+  // Curbside meters carry no entrance queue, so diversion is not applicable there.
 
   // 'smart_auto': Fixed 3-role contract:
   // Slot #1 = Best EV Supercharger, Slot #2 = Best Smooth Carpark (distinct from #1), Slot #3 = Closest Vacant Smart Meter (within 5km)
@@ -621,7 +869,14 @@ export function computeProactiveSuggestions(
     });
   }
 
-  return suggestions.slice(0, 3);
+  return applyHighQueueBackupDiversion(
+    suggestions.slice(0, 3),
+    carparks,
+    userCoords,
+    tunnels,
+    intentMode,
+    evPowerFilter
+  );
 }
 
 // Generate realistic intermediate street waypoints when offline or while OSRM resolves
@@ -752,18 +1007,38 @@ export async function fetchSmartUnifiedRoute(
 
         if (res.ok) {
           const data = await res.json();
+          // Accept both live providers: Google Routes API v2 and the server-side
+          // OSRM + TD live-speed hybrid (Agent 1's osrm_td_hybrid payload).
+          const liveProvider: 'google_maps' | 'osrm_td_hybrid' | null =
+            data?.provider === 'google_maps' || data?.provider === 'osrm_td_hybrid'
+              ? data.provider
+              : null;
           if (
-            data.provider === 'google_maps' &&
+            liveProvider &&
+            data?.success !== false &&
             Array.isArray(data.coordinates) &&
             data.coordinates.length >= 2
           ) {
+            const straightish = haversineDistanceKm(origin, destination) * HK_WINDING_FACTOR;
+            const rawDistance = Number(data.distanceKm);
+            const rawDuration = Number(data.durationMins);
             const result: UnifiedRouteGeometry = {
-              coordinates: data.coordinates,
-              distanceKm: data.distanceKm,
-              durationMins: data.durationMins,
-              provider: 'google_maps',
-              routeSummary: data.routeSummary || 'Google Maps 實時路況最優推薦路線',
-              steps: data.steps,
+              coordinates: data.coordinates as [number, number][],
+              distanceKm:
+                Number.isFinite(rawDistance) && rawDistance > 0
+                  ? rawDistance
+                  : Number(straightish.toFixed(2)),
+              durationMins:
+                Number.isFinite(rawDuration) && rawDuration > 0
+                  ? Math.round(rawDuration)
+                  : Math.max(2, Math.round(estimateDriveMins(straightish, 32))),
+              provider: liveProvider,
+              routeSummary:
+                data.routeSummary ||
+                (liveProvider === 'google_maps'
+                  ? 'Google Maps 實時路況最優推薦路線'
+                  : '運輸署即時車速 + OSRM 最短路線'),
+              steps: Array.isArray(data.steps) ? data.steps : undefined,
             };
             routeMemoryCache.set(routeKey, result);
             return result;
@@ -839,6 +1114,7 @@ export function buildTrafficAwareRoutePlan(params: {
   );
 
   const isGoogle = unifiedGeometry?.provider === 'google_maps';
+  const isTdHybrid = unifiedGeometry?.provider === 'osrm_td_hybrid';
   const roadDistanceKm = unifiedGeometry && unifiedGeometry.distanceKm > 0
     ? unifiedGeometry.distanceKm
     : baseEval.routeDistanceKm;
@@ -853,6 +1129,13 @@ export function buildTrafficAwareRoutePlan(params: {
     freeFlowDriveMins = Math.max(1, Math.round(totalGoogleMins * 0.82));
     trafficDelayMins = Math.max(0, totalGoogleMins - freeFlowDriveMins);
     totalEtaMins = totalGoogleMins + queueWaitMins;
+  } else if (isTdHybrid && unifiedGeometry && unifiedGeometry.durationMins > 0 && unifiedGeometry.distanceKm > 0) {
+    // Server-side OSRM geometry priced with TD live segment speeds: honour it
+    // instead of re-applying the local speed heuristic (avoids double counting).
+    const liveDriveMins = Math.max(2, Math.round(unifiedGeometry.durationMins));
+    freeFlowDriveMins = Math.max(2, Math.round((unifiedGeometry.distanceKm / 42) * 60));
+    trafficDelayMins = Math.max(0, liveDriveMins - freeFlowDriveMins);
+    totalEtaMins = liveDriveMins + queueWaitMins;
   } else {
     freeFlowDriveMins = unifiedGeometry && unifiedGeometry.distanceKm > 0
       ? Math.max(2, Math.round((unifiedGeometry.distanceKm / 42) * 60))
@@ -907,7 +1190,7 @@ export function buildTrafficAwareRoutePlan(params: {
   // Build steps breakdown
   let steps: RouteStepInstruction[] = [];
 
-  if (isGoogle && unifiedGeometry?.steps && unifiedGeometry.steps.length > 0) {
+  if (unifiedGeometry?.steps && unifiedGeometry.steps.length > 0) {
     steps = unifiedGeometry.steps.map((st, i) => ({
       stepIndex: i + 1,
       instructionZh: st.instruction,
